@@ -1,0 +1,26 @@
+[project]
+name = "kitchen-hand-wm"
+version = "0.1.0"
+description = "Hand-conditioned kitchen world model built on V-JEPA 2 and EPIC-KITCHENS-100"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "torchvision>=0.17.0",
+    "transformers>=4.49.0",
+    "peft>=0.14.0",
+    "accelerate>=0.30.0",
+    "numpy>=1.26.0",
+    "pandas>=2.2.0",
+    "opencv-python>=4.9.0",
+    "pillow>=10.0.0",
+    "tqdm>=4.66.0",
+    "pyyaml>=6.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "jupyter>=1.0.0",
+    "matplotlib>=3.8.0",
+    "ipywidgets>=8.1.0",
+]
