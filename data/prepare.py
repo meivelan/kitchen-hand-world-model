@@ -1,12 +1,8 @@
-"""Prepare 16-frame EPIC-KITCHENS-100 clips and hand-motion tensors.
+"""Download and prepare `lerobot/droid_100` 16-frame clips with action/state tensors.
 
-Expected inputs (downloaded separately by the user):
-- Videos under `--video_dir` (e.g. `data/raw/P01_01.MP4` or `P01/videos/P01_01.MP4`)
-- EPIC-KITCHENS-100 action CSVs & hand-object bounding-box annotations under `--annotations_dir`
-
-Outputs under `--output_dir`:
-- `clips/<clip_id>.pt` containing `frames` (T, C, H, W) uint8 and `hand_motion` (T, D) float32
-- `manifest.json` with train/val/test split metadata (split by whole `video_id`)
+Downloads `lerobot/droid_100` (LeRobot v2.0 format) via `huggingface_hub` into `--raw_dir`,
+reads per-episode parquet trajectories (`observation.state`, `action`) and MP4 camera
+streams (`observation.images.<camera>`), and writes 16-frame clips to `--output_dir`.
 """
 
 from __future__ import annotations
@@ -21,39 +17,50 @@ import cv2
 import numpy as np
 import pandas as pd
 import torch
+from huggingface_hub import snapshot_download
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
 
-HAND_STATE_DIM = 10  # [lx, ly, lw, lh, l_present, rx, ry, rw, rh, r_present]
-HAND_MOTION_DIM = 20  # [state_t (10), delta_t (10)]
+DEFAULT_REPO_ID = "lerobot/droid_100"
+DEFAULT_CAMERA = "exterior_image_1_left"
+STATE_DIM = 7
+ACTION_DIM = 7
+ACTION_COND_DIM = STATE_DIM + ACTION_DIM  # 14: [observation.state (7), action (7)]
 
 
 @dataclass
 class ClipRecord:
     clip_id: str
-    video_id: str
+    episode_index: int
     split: str
     start_frame: int
     end_frame: int
+    task_index: int
     path: str
-    narration: str = ""
 
 
-def find_video_path(video_dir: Path, video_id: str) -> Path | None:
-    """Locate a video file by `video_id` under `video_dir`."""
-    for ext in (".MP4", ".mp4", ".mkv", ".avi"):
-        candidates = list(video_dir.rglob(f"{video_id}{ext}"))
-        if candidates:
-            return candidates[0]
-    return None
+def download_droid_100(raw_dir: Path, repo_id: str = DEFAULT_REPO_ID) -> Path:
+    """Download `lerobot/droid_100` from Hugging Face Hub if not already present."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    info_path = raw_dir / "meta" / "info.json"
+    if info_path.exists():
+        return raw_dir
+
+    print(f"Downloading {repo_id} to {raw_dir}...")
+    snapshot_download(
+        repo_id=repo_id,
+        repo_type="dataset",
+        local_dir=str(raw_dir),
+    )
+    return raw_dir
 
 
 def sample_clip_frames(
     video_path: Path,
     start_frame: int,
     num_frames: int = 16,
-    stride: int = 2,
+    stride: int = 1,
     image_size: int = 256,
 ) -> np.ndarray:
     """Read `num_frames` RGB frames from `video_path` at `stride` and resize to `image_size`."""
@@ -81,127 +88,103 @@ def sample_clip_frames(
         )
 
     # (T, H, W, C) -> (T, C, H, W)
-    arr = np.stack(frames, axis=0).transpose(0, 3, 1, 2)
-    return arr
+    return np.stack(frames, axis=0).transpose(0, 3, 1, 2)
 
 
-def extract_hand_motion(
-    hand_boxes: pd.DataFrame | None,
-    frame_indices: list[int],
-) -> np.ndarray:
-    """Build a (T, HAND_MOTION_DIM) float32 tensor from per-frame hand boxes.
-
-    Expected `hand_boxes` columns (normalized to [0, 1] or pixel coords—adapt to your
-    EPIC-KITCHENS-100 annotation format):
-        frame, side ('left'/'right'), cx, cy, w, h
-
-    Note: EPIC-KITCHENS-100 uses a head-mounted camera, so 2D hand motion in image
-    coordinates mixes hand articulation with head ego-motion.
-    """
-    t_steps = len(frame_indices)
-    states = np.zeros((t_steps, HAND_STATE_DIM), dtype=np.float32)
-
-    if hand_boxes is not None and not hand_boxes.empty:
-        grouped = hand_boxes.groupby("frame")
-        for t, f_idx in enumerate(frame_indices):
-            if f_idx not in grouped.groups:
-                continue
-            rows = grouped.get_group(f_idx)
-            for _, row in rows.iterrows():
-                side = str(row.get("side", "")).lower()
-                vec = np.array(
-                    [row["cx"], row["cy"], row["w"], row["h"], 1.0],
-                    dtype=np.float32,
-                )
-                if side.startswith("l"):
-                    states[t, 0:5] = vec
-                elif side.startswith("r"):
-                    states[t, 5:10] = vec
-
-    deltas = np.zeros_like(states)
-    deltas[1:] = states[1:] - states[:-1]
-    return np.concatenate([states, deltas], axis=-1)
-
-
-def split_videos(
-    video_ids: list[str],
-    val_ratio: float = 0.15,
-    test_ratio: float = 0.15,
+def split_episodes(
+    episode_indices: list[int],
+    val_ratio: float = 0.1,
+    test_ratio: float = 0.1,
     seed: int = 42,
-) -> dict[str, str]:
-    """Assign whole videos to train/val/test so no video leaks across splits."""
+) -> dict[int, str]:
+    """Assign whole episodes to train/val/test so no trajectory leaks across splits."""
     rng = np.random.default_rng(seed)
-    unique_ids = sorted(set(video_ids))
-    rng.shuffle(unique_ids)
+    unique_eps = sorted(set(episode_indices))
+    rng.shuffle(unique_eps)
 
-    n = len(unique_ids)
+    n = len(unique_eps)
     n_test = max(1, int(round(n * test_ratio))) if n >= 3 else 0
     n_val = max(1, int(round(n * val_ratio))) if n >= 2 else 0
 
-    mapping: dict[str, str] = {}
-    for i, vid in enumerate(unique_ids):
+    mapping: dict[int, str] = {}
+    for i, ep in enumerate(unique_eps):
         if i < n_test:
-            mapping[vid] = "test"
+            mapping[ep] = "test"
         elif i < n_test + n_val:
-            mapping[vid] = "val"
+            mapping[ep] = "val"
         else:
-            mapping[vid] = "train"
+            mapping[ep] = "train"
     return mapping
 
 
-def load_hand_boxes_for_video(annotations_dir: Path, video_id: str) -> pd.DataFrame | None:
-    """Load precomputed EPIC-KITCHENS-100 hand bounding boxes for `video_id` if present.
-
-    Adapt this loader to match the exact CSV/PKL schema you download from
-    `epic-kitchens/EPIC-Kitchens-100-Annotations`.
-    """
-    candidate = annotations_dir / "hand_objects" / f"{video_id}.csv"
-    if candidate.exists():
-        return pd.read_csv(candidate)
-    return None
+def _resolve_episode_paths(
+    raw_dir: Path,
+    episode_index: int,
+    camera: str,
+    chunks_size: int = 1000,
+) -> tuple[Path, Path]:
+    chunk = episode_index // chunks_size
+    parquet_path = raw_dir / "data" / f"chunk-{chunk:03d}" / f"episode_{episode_index:06d}.parquet"
+    video_path = (
+        raw_dir
+        / "videos"
+        / f"chunk-{chunk:03d}"
+        / f"observation.images.{camera}"
+        / f"episode_{episode_index:06d}.mp4"
+    )
+    return parquet_path, video_path
 
 
 def prepare_dataset(
-    video_dir: Path,
-    annotations_dir: Path,
+    raw_dir: Path,
     output_dir: Path,
+    repo_id: str = DEFAULT_REPO_ID,
+    camera: str = DEFAULT_CAMERA,
     num_frames: int = 16,
-    stride: int = 2,
+    stride: int = 1,
+    clip_stride: int = 16,
     image_size: int = 256,
-    max_clips_per_video: int = 20,
+    max_episodes: int | None = None,
+    max_clips_per_episode: int = 10,
     seed: int = 42,
 ) -> list[ClipRecord]:
-    """Cut clips from available videos and save tensors + manifest."""
+    """Download `lerobot/droid_100` (if needed) and save 16-frame clips + manifest."""
+    download_droid_100(raw_dir, repo_id=repo_id)
+
+    info_path = raw_dir / "meta" / "info.json"
+    with info_path.open("r", encoding="utf-8") as f:
+        info = json.load(f)
+
+    total_episodes = int(info.get("total_episodes", 100))
+    chunks_size = int(info.get("chunks_size", 1000))
+    episode_indices = list(range(total_episodes))
+    if max_episodes is not None:
+        episode_indices = episode_indices[:max_episodes]
+
+    episode_splits = split_episodes(episode_indices, seed=seed)
+
     clips_dir = output_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
-
-    action_csv = annotations_dir / "EPIC_100_train.csv"
-    if not action_csv.exists():
-        raise FileNotFoundError(
-            f"Missing {action_csv}. Download EPIC-Kitchens-100-Annotations into {annotations_dir}."
-        )
-
-    df = pd.read_csv(action_csv)
-    available_videos = [
-        vid for vid in df["video_id"].unique() if find_video_path(video_dir, vid) is not None
-    ]
-    if not available_videos:
-        raise FileNotFoundError(f"No matching EPIC-KITCHENS videos found under {video_dir}.")
-
-    video_splits = split_videos(available_videos, seed=seed)
     records: list[ClipRecord] = []
 
-    for vid in tqdm(available_videos, desc="Preparing videos"):
-        video_path = find_video_path(video_dir, vid)
-        assert video_path is not None
-        hand_boxes = load_hand_boxes_for_video(annotations_dir, vid)
+    span = (num_frames - 1) * stride + 1
+    for ep in tqdm(episode_indices, desc=f"Preparing {repo_id} ({camera})"):
+        parquet_path, video_path = _resolve_episode_paths(raw_dir, ep, camera, chunks_size)
+        if not parquet_path.exists() or not video_path.exists():
+            continue
 
-        vid_rows = df[df["video_id"] == vid].head(max_clips_per_video)
-        for idx, row in vid_rows.iterrows():
-            start_frame = int(row.get("start_frame", 0))
-            end_frame = start_frame + (num_frames - 1) * stride
+        df = pd.read_parquet(parquet_path)
+        n_rows = len(df)
+        if n_rows < span:
+            continue
+
+        states = np.stack(df["observation.state"].to_numpy()).astype(np.float32)
+        actions = np.stack(df["action"].to_numpy()).astype(np.float32)
+        action_cond_full = np.concatenate([states, actions], axis=-1)  # (N, 14)
+
+        starts = list(range(0, n_rows - span + 1, clip_stride))[:max_clips_per_episode]
+        for start_frame in starts:
             frame_indices = [start_frame + i * stride for i in range(num_frames)]
-
             try:
                 frames = sample_clip_frames(
                     video_path,
@@ -213,25 +196,26 @@ def prepare_dataset(
             except ValueError:
                 continue
 
-            hand_motion = extract_hand_motion(hand_boxes, frame_indices)
-            clip_id = f"{vid}_{start_frame}_{idx}"
+            action_cond = action_cond_full[frame_indices]
+            task_index = int(df["task_index"].iloc[start_frame]) if "task_index" in df.columns else -1
+            clip_id = f"ep{ep:04d}_f{start_frame:05d}"
             clip_path = clips_dir / f"{clip_id}.pt"
             torch.save(
                 {
                     "frames": torch.from_numpy(frames),
-                    "hand_motion": torch.from_numpy(hand_motion),
+                    "action_cond": torch.from_numpy(action_cond),
                 },
                 clip_path,
             )
             records.append(
                 ClipRecord(
                     clip_id=clip_id,
-                    video_id=vid,
-                    split=video_splits[vid],
+                    episode_index=ep,
+                    split=episode_splits[ep],
                     start_frame=start_frame,
-                    end_frame=end_frame,
+                    end_frame=frame_indices[-1],
+                    task_index=task_index,
                     path=str(clip_path.relative_to(output_dir)),
-                    narration=str(row.get("narration", "")),
                 )
             )
 
@@ -239,12 +223,12 @@ def prepare_dataset(
     with manifest_path.open("w", encoding="utf-8") as f:
         json.dump([asdict(r) for r in records], f, indent=2)
 
-    print(f"Saved {len(records)} clips across {len(available_videos)} videos to {output_dir}")
+    print(f"Saved {len(records)} clips across {len(episode_indices)} episodes to {output_dir}")
     return records
 
 
-class KitchenHandDataset(Dataset):
-    """PyTorch Dataset returning 16-frame clips and hand-motion sequences."""
+class DroidActionDataset(Dataset):
+    """PyTorch Dataset returning 16-frame clips and 14-dim state/action sequences."""
 
     def __init__(self, processed_dir: str | Path, split: str = "train", max_clips: int | None = None):
         self.processed_dir = Path(processed_dir)
@@ -267,27 +251,34 @@ class KitchenHandDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, Any]:
         rec = self.records[idx]
         payload = torch.load(self.processed_dir / rec["path"], weights_only=True)
-        # Normalize uint8 frames to float32 [0, 1]
         frames = payload["frames"].float() / 255.0
-        hand_motion = payload["hand_motion"].float()
+        action_cond = payload["action_cond"].float()
         return {
             "clip_id": rec["clip_id"],
-            "video_id": rec["video_id"],
+            "episode_index": rec["episode_index"],
+            "task_index": rec.get("task_index", -1),
             "frames": frames,
-            "hand_motion": hand_motion,
-            "narration": rec.get("narration", ""),
+            "action_cond": action_cond,
         }
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Prepare EPIC-KITCHENS-100 clips for V-JEPA 2.")
-    parser.add_argument("--video_dir", type=Path, default=Path("data/raw"))
-    parser.add_argument("--annotations_dir", type=Path, default=Path("data/annotations"))
+    parser = argparse.ArgumentParser(description="Prepare lerobot/droid_100 clips for V-JEPA 2.")
+    parser.add_argument("--repo_id", type=str, default=DEFAULT_REPO_ID)
+    parser.add_argument("--raw_dir", type=Path, default=Path("data/raw/droid_100"))
     parser.add_argument("--output_dir", type=Path, default=Path("data/processed"))
+    parser.add_argument(
+        "--camera",
+        type=str,
+        default=DEFAULT_CAMERA,
+        choices=["exterior_image_1_left", "exterior_image_2_left", "wrist_image_left"],
+    )
     parser.add_argument("--num_frames", type=int, default=16)
-    parser.add_argument("--stride", type=int, default=2)
+    parser.add_argument("--stride", type=int, default=1)
+    parser.add_argument("--clip_stride", type=int, default=16)
     parser.add_argument("--image_size", type=int, default=256)
-    parser.add_argument("--max_clips_per_video", type=int, default=20)
+    parser.add_argument("--max_episodes", type=int, default=None)
+    parser.add_argument("--max_clips_per_episode", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -295,12 +286,15 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     args = parse_args()
     prepare_dataset(
-        video_dir=args.video_dir,
-        annotations_dir=args.annotations_dir,
+        raw_dir=args.raw_dir,
         output_dir=args.output_dir,
+        repo_id=args.repo_id,
+        camera=args.camera,
         num_frames=args.num_frames,
         stride=args.stride,
+        clip_stride=args.clip_stride,
         image_size=args.image_size,
-        max_clips_per_video=args.max_clips_per_video,
+        max_episodes=args.max_episodes,
+        max_clips_per_episode=args.max_clips_per_episode,
         seed=args.seed,
     )

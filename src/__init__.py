@@ -1,3 +1,3 @@
-from src.model import HandConditionedVJEPA2, HandMotionEncoder
+from src.model import ActionConditionedVJEPA2, ActionEncoder, ModelConfig
 
-__all__ = ["HandConditionedVJEPA2", "HandMotionEncoder"]
+__all__ = ["ActionConditionedVJEPA2", "ActionEncoder", "ModelConfig"]

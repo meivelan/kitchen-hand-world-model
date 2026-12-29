@@ -1,42 +1,44 @@
-# Kitchen Hand World Model (`kitchen-hand-wm`)
+# Action-Conditioned World Model (`kitchen-hand-wm`)
 
-A hand-conditioned kitchen world model built on top of **V-JEPA 2** (`facebook/vjepa2-vitl-fpc64-256`) with **LoRA** (`peft`) and trained on **EPIC-KITCHENS-100** egocentric kitchen videos.
+An action-conditioned physical world model built on **V-JEPA 2** (`facebook/vjepa2-vitl-fpc64-256`) with **LoRA** (`peft`), fine-tuned on real-world robot teleoperation episodes from **[`lerobot/droid_100`](https://huggingface.co/datasets/lerobot/droid_100)**.
 
 ## Stack Overview
 
 - **Base Model**: [`facebook/vjepa2-vitl-fpc64-256`](https://huggingface.co/facebook/vjepa2-vitl-fpc64-256) loaded via Hugging Face `transformers` (encoder + predictor), adapted with **LoRA** (`peft`).
-  - Uses **16-frame clips** to fit within free/single-GPU memory constraints.
-  - Skips V-JEPA 2-AC (ViT-giant trained on robot trajectories) in favor of the lighter ViT-Large backbone.
-- **Dataset**: [EPIC-KITCHENS-100](https://epic-kitchens.github.io/2022) (start with 10–20 videos, holding whole videos out for testing, plus custom phone clips for an out-of-distribution demo).
-  - Fetch specific videos with [`epic-kitchens-download-scripts`](https://github.com/epic-kitchens/epic-kitchens-download-scripts).
-  - Use [`EPIC-Kitchens-100-Annotations`](https://github.com/epic-kitchens/EPIC-Kitchens-100-Annotations) for action labels and automatic hand/object bounding boxes (no separate hand tracker required).
+  - Uses **16-frame clips** to fit within single/free-GPU memory constraints.
+  - Skips V-JEPA 2-AC (ViT-giant) in favor of the lighter ViT-Large backbone with a custom learned action-conditioning projection.
+- **Dataset**: [`lerobot/droid_100`](https://huggingface.co/datasets/lerobot/droid_100) (100 real-world DROID teleoperation episodes, 15 FPS).
+  - Multi-camera RGB feeds (`exterior_image_1_left`, `exterior_image_2_left`, `wrist_image_left`).
+  - 7-DoF robot `action` + 7-DoF proprioceptive `observation.state` (14-dim conditioning vector per frame).
+  - Split by **whole `episode_index`** into `train` / `val` / `test` so no episode leaks across splits.
 
 ## Repository Structure
 
 ```text
 kitchen-hand-WM/
 ├── data/
-│   └── prepare.py       # Cut 16-frame clips, extract hand-motion tensors from annotations
+│   └── prepare.py       # Download lerobot/droid_100, cut 16-frame clips + action/state tensors
 ├── src/
-│   ├── model.py         # V-JEPA 2 + LoRA + hand-motion conditioning projection
-│   ├── train.py         # Training loop (single-clip check, 10-clip overfit, full subset)
-│   └── eval.py          # Evaluation: untuned vs. tuned vs. no-change vs. shuffled hands
+│   ├── model.py         # V-JEPA 2 + LoRA + action/state conditioning projection
+│   ├── train.py         # Training loop (sanity check, 10-clip overfit, full training, last.pt resume)
+│   └── eval.py          # Evaluation: no-change vs. untuned vs. shuffled actions vs. tuned
 ├── notebooks/
-│   └── demo.ipynb       # Interactive sanity check & phone-clip rollout demo
+│   └── demo.ipynb       # Interactive sanity check & 1-step action scoring demo
 ├── pyproject.toml
 └── README.md
 ```
 
 ## Order of Work
 
-1. **Sanity check**: Pass one 16-frame clip through the pretrained V-JEPA 2 encoder and predictor.
-2. **Overfit test**: Overfit on ~10 clips (`python -m src.train --max_clips 10 --epochs 50`) to verify loss convergence and conditioning wiring.
-3. **Full subset training**: Train on the 10–20 video subset with whole videos held out for validation/testing.
-4. **Baselines & Comparisons** (`src/eval.py`):
-   - **Untuned**: Pretrained V-JEPA 2 predictor without LoRA or hand conditioning.
-   - **No-change**: Predict next latent state = current latent state (persistence baseline).
-   - **Shuffled hands**: Trained model evaluated with mismatched/shuffled hand-motion vectors to verify conditioning sensitivity.
-5. **Extra Demo**: Run inference on your own phone-recorded kitchen clips in `notebooks/demo.ipynb`.
+1. **Sanity check**: Pass one 16-frame clip through the pretrained V-JEPA 2 encoder and predictor (`python -m src.train --sanity_check`).
+2. **Prepare data**: Download & slice `lerobot/droid_100` (`python -m data.prepare`).
+3. **Overfit test**: Overfit on ~10 clips (`python -m src.train --max_clips 10 --epochs 50`) to verify loss convergence and action conditioning.
+4. **Full training**: Train on the 100-episode subset with periodic `last.pt` checkpointing (`python -m src.train --epochs 20 --batch_size 4`).
+5. **Baselines & Comparisons** (`python -m src.eval`):
+   - **No-change**: Persistence baseline (future latent = context latent).
+   - **Untuned V-JEPA 2**: Pretrained predictor without LoRA or action conditioning.
+   - **Tuned + Shuffled Actions**: Trained model evaluated with mismatched/shuffled actions to verify conditioning sensitivity.
+   - **Tuned + True Actions (Ours)**: Full action-conditioned model.
 
 ## Setup
 
@@ -44,32 +46,29 @@ kitchen-hand-WM/
 # Using uv (recommended) or pip
 uv sync
 # or: pip install -e ".[dev]"
-```
 
-Place downloaded EPIC-KITCHENS-100 videos under `data/raw/` and annotation CSV/PKL files under `data/annotations/`, then run:
-
-```bash
-python -m data.prepare --video_dir data/raw --annotations_dir data/annotations --output_dir data/processed
+# Download & prepare lerobot/droid_100 (16-frame clips, exterior_image_1_left)
+python -m data.prepare --output_dir data/processed --camera exterior_image_1_left
 ```
 
 ## Results
 
-_TBD — populate after running `src/eval.py`._
+_TBD — populate after running `python -m src.eval`._
 
 | Model / Baseline | Latent Prediction MSE ↓ | Cosine Similarity ↑ | Notes |
 | --- | --- | --- | --- |
 | No-change baseline | - | - | |
 | Untuned V-JEPA 2 | - | - | |
-| Tuned + Shuffled Hands | - | - | |
-| **Tuned + Hand Motion (Ours)** | - | - | |
+| Tuned + Shuffled Actions | - | - | |
+| **Tuned + True Actions (Ours)** | - | - | |
 
 ## Known Limitations & Failure Modes
 
-- **Head-camera motion**: EPIC-KITCHENS-100 is recorded from a head-mounted camera. Because the camera moves with the wearer's head, observed 2D hand motion in image coordinates mixes actual hand articulation/translation with ego-motion (head rotation/translation).
-- **16-frame horizon**: Clipping to 16 frames saves GPU memory compared to the 64-frame pretraining context, which limits long-horizon temporal context.
-- **Automatic bounding boxes**: EPIC-KITCHENS-100 hand/object boxes are automatically generated and can contain occasional detection dropouts or jitter.
+- **16-frame horizon**: Clipping to 16 frames (~1.07s at 15 FPS) saves GPU memory compared to the 64-frame pretraining context, which limits long-horizon planning.
+- **Single-camera view**: Conditioning on one exterior camera (`exterior_image_1_left`) can suffer from occlusion when the robot arm blocks the manipulated object; multi-view fusion (`wrist_image_left`) is a natural next step.
+- **Latent-space evaluation**: Evaluating in V-JEPA 2 latent space measures semantic/physical predictability rather than pixel reconstruction.
 
-## License & Attribution
+## Attribution
 
-- Dataset: [EPIC-KITCHENS-100](https://epic-kitchens.github.io/2022) is licensed under **CC BY-NC 4.0** (non-commercial use only). Please credit the EPIC-KITCHENS-100 authors when publishing or sharing results.
+- Dataset: [`lerobot/droid_100`](https://huggingface.co/datasets/lerobot/droid_100) (DROID / LeRobot).
 - Base model & code references: [`facebookresearch/vjepa2`](https://github.com/facebookresearch/vjepa2) and [`facebook/vjepa2-vitl-fpc64-256`](https://huggingface.co/facebook/vjepa2-vitl-fpc64-256).

@@ -1,9 +1,9 @@
-"""Evaluate the hand-conditioned world model against key baselines:
+"""Evaluate the action-conditioned world model against key baselines:
 
 1. `no_change`: Persistence baseline (predict future latents == context latents).
-2. `untuned`: Pretrained V-JEPA 2 predictor without LoRA or hand conditioning.
-3. `shuffled_hands`: Tuned model with batch-shuffled hand-motion conditioning.
-4. `tuned`: Full tuned model with aligned hand-motion conditioning.
+2. `untuned`: Pretrained V-JEPA 2 predictor without LoRA or action conditioning.
+3. `shuffled_actions`: Tuned model with batch-shuffled robot action conditioning.
+4. `tuned`: Full tuned model with aligned robot action conditioning.
 """
 
 from __future__ import annotations
@@ -16,13 +16,13 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from data.prepare import KitchenHandDataset
-from src.model import DEFAULT_MODEL_ID, HandConditionedVJEPA2, ModelConfig
+from data.prepare import DroidActionDataset
+from src.model import ActionConditionedVJEPA2, DEFAULT_MODEL_ID, ModelConfig
 
 
 @torch.no_grad()
 def evaluate_mode(
-    model: HandConditionedVJEPA2,
+    model: ActionConditionedVJEPA2,
     loader: DataLoader,
     device: torch.device,
     mode: str,
@@ -35,13 +35,13 @@ def evaluate_mode(
 
     for batch in tqdm(loader, desc=f"Eval [{mode}]"):
         frames = batch["frames"].to(device)
-        hand_motion = batch["hand_motion"].to(device)
+        action_cond = batch["action_cond"].to(device)
 
-        if mode == "shuffled_hands" and hand_motion.shape[0] > 1:
-            perm = torch.randperm(hand_motion.shape[0], device=device)
-            hand_motion = hand_motion[perm]
+        if mode == "shuffled_actions" and action_cond.shape[0] > 1:
+            perm = torch.randperm(action_cond.shape[0], device=device)
+            action_cond = action_cond[perm]
 
-        out = model(frames, hand_motion=None if mode == "untuned" else hand_motion)
+        out = model(frames, action_cond=None if mode == "untuned" else action_cond)
 
         if mode == "no_change":
             ctx = out["ctx_latents"]
@@ -62,16 +62,15 @@ def evaluate_mode(
 
 def main(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    test_ds = KitchenHandDataset(args.data_dir, split=args.split)
+    test_ds = DroidActionDataset(args.data_dir, split=args.split)
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False)
 
-    # 1. Untuned + no-change baselines
     untuned_cfg = ModelConfig(
         model_id=args.model_id,
         use_lora=False,
-        use_hand_conditioning=False,
+        use_action_conditioning=False,
     )
-    untuned_model = HandConditionedVJEPA2(untuned_cfg).to(device)
+    untuned_model = ActionConditionedVJEPA2(untuned_cfg).to(device)
     no_change_mse, no_change_cos = evaluate_mode(untuned_model, test_loader, device, "no_change")
     untuned_mse, untuned_cos = evaluate_mode(untuned_model, test_loader, device, "untuned")
 
@@ -80,17 +79,16 @@ def main(args: argparse.Namespace) -> None:
         ("Untuned V-JEPA 2", untuned_mse, untuned_cos),
     ]
 
-    # 2. Tuned + shuffled hands if checkpoint exists
     if args.checkpoint is not None and args.checkpoint.exists():
         ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
         tuned_cfg: ModelConfig = ckpt["config"]
-        tuned_model = HandConditionedVJEPA2(tuned_cfg).to(device)
+        tuned_model = ActionConditionedVJEPA2(tuned_cfg).to(device)
         tuned_model.load_state_dict(ckpt["model_state_dict"])
 
-        shuf_mse, shuf_cos = evaluate_mode(tuned_model, test_loader, device, "shuffled_hands")
+        shuf_mse, shuf_cos = evaluate_mode(tuned_model, test_loader, device, "shuffled_actions")
         tuned_mse, tuned_cos = evaluate_mode(tuned_model, test_loader, device, "tuned")
-        results.append(("Tuned + Shuffled Hands", shuf_mse, shuf_cos))
-        results.append(("Tuned + Hand Motion", tuned_mse, tuned_cos))
+        results.append(("Tuned + Shuffled Actions", shuf_mse, shuf_cos))
+        results.append(("Tuned + True Actions", tuned_mse, tuned_cos))
     else:
         print(f"Checkpoint not found at {args.checkpoint}; skipping tuned evaluations.")
 
@@ -102,7 +100,7 @@ def main(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate kitchen hand world model baselines.")
+    parser = argparse.ArgumentParser(description="Evaluate action-conditioned world model baselines.")
     parser.add_argument("--data_dir", type=Path, default=Path("data/processed"))
     parser.add_argument("--split", type=str, default="test", choices=["val", "test"])
     parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/best.pt"))
