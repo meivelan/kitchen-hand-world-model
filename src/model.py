@@ -29,7 +29,7 @@ class ModelConfig:
     lora_r: int = 8
     lora_alpha: int = 16
     lora_dropout: float = 0.05
-    lora_target_modules: tuple[str, ...] = ("q_proj", "v_proj")
+    lora_target_modules: tuple[str, ...] = ("query", "value")
     use_lora: bool = True
     use_action_conditioning: bool = True
     freeze_encoder: bool = True
