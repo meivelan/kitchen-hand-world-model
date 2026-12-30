@@ -56,6 +56,38 @@ def download_droid_100(raw_dir: Path, repo_id: str = DEFAULT_REPO_ID) -> Path:
     return raw_dir
 
 
+def _sample_with_pyav(
+    video_path: Path,
+    start_frame: int,
+    num_frames: int,
+    stride: int,
+    image_size: int,
+) -> np.ndarray:
+    """Decode frames using PyAV (handles AV1-encoded LeRobot videos reliably)."""
+    import av
+
+    needed = {start_frame + i * stride: i for i in range(num_frames)}
+    max_idx = start_frame + (num_frames - 1) * stride
+    collected: dict[int, np.ndarray] = {}
+
+    with av.open(str(video_path)) as container:
+        stream = container.streams.video[0]
+        for idx, frame in enumerate(container.decode(stream)):
+            if idx in needed:
+                rgb = frame.to_ndarray(format="rgb24")
+                resized = cv2.resize(rgb, (image_size, image_size), interpolation=cv2.INTER_AREA)
+                collected[idx] = resized
+            if idx >= max_idx:
+                break
+
+    if len(collected) < num_frames:
+        raise ValueError(
+            f"PyAV: clip starting at {start_frame} in {video_path.name} yielded {len(collected)}/{num_frames} frames."
+        )
+    frames = [collected[start_frame + i * stride] for i in range(num_frames)]
+    return np.stack(frames, axis=0).transpose(0, 3, 1, 2)
+
+
 def sample_clip_frames(
     video_path: Path,
     start_frame: int,
@@ -64,6 +96,11 @@ def sample_clip_frames(
     image_size: int = 256,
 ) -> np.ndarray:
     """Read `num_frames` RGB frames from `video_path` at `stride` and resize to `image_size`."""
+    try:
+        return _sample_with_pyav(video_path, start_frame, num_frames, stride, image_size)
+    except ImportError:
+        pass
+
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open video: {video_path}")
@@ -223,6 +260,13 @@ def prepare_dataset(
     with manifest_path.open("w", encoding="utf-8") as f:
         json.dump([asdict(r) for r in records], f, indent=2)
 
+    if not records:
+        raise RuntimeError(
+            f"No clips were extracted from {raw_dir}. "
+            "Ensure `av` (PyAV) is installed for AV1 video decoding and check that "
+            "data/ and videos/ exist under --raw_dir."
+        )
+
     print(f"Saved {len(records)} clips across {len(episode_indices)} episodes to {output_dir}")
     return records
 
@@ -244,6 +288,11 @@ class DroidActionDataset(Dataset):
         self.records = [r for r in all_records if r["split"] == split]
         if max_clips is not None:
             self.records = self.records[:max_clips]
+        if not self.records:
+            raise ValueError(
+                f"0 clips found for split='{split}' in {manifest_path}. "
+                "Re-run `python -m data.prepare` and verify clips were extracted."
+            )
 
     def __len__(self) -> int:
         return len(self.records)
