@@ -104,16 +104,28 @@ class ActionConditionedVJEPA2(nn.Module):
     def predict_future_latents(
         self,
         context_latents: torch.Tensor,
+        total_tokens: int,
         action_cond: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the V-JEPA 2 predictor conditioned on `action_cond`."""
+        bsz, n_ctx, _ = context_latents.shape
+        device = context_latents.device
+
         conditioned = context_latents
         if self.action_encoder is not None and action_cond is not None:
             action_emb = self.action_encoder(action_cond)
             conditioned = conditioned + action_emb
 
         if hasattr(self.backbone, "predictor"):
-            pred_out = self.backbone.predictor(conditioned)
+            context_mask = [torch.arange(0, n_ctx, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)]
+            target_mask = [
+                torch.arange(n_ctx, total_tokens, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
+            ]
+            pred_out = self.backbone.predictor(
+                conditioned,
+                context_mask=context_mask,
+                target_mask=target_mask,
+            )
             return pred_out.last_hidden_state if hasattr(pred_out, "last_hidden_state") else pred_out
         return conditioned
 
@@ -123,20 +135,27 @@ class ActionConditionedVJEPA2(nn.Module):
         action_cond: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute predicted future latents and target future latents for a 16-frame clip."""
-        t_ctx = self.cfg.context_frames
-        ctx_frames = frames[:, :t_ctx]
-        tgt_frames = frames[:, t_ctx:]
-
         with torch.no_grad():
-            ctx_latents = self.encode_frames(ctx_frames)
-            tgt_latents = self.encode_frames(tgt_frames)
+            full_latents = self.encode_frames(frames)
 
-        pred_latents = self.predict_future_latents(ctx_latents, action_cond=action_cond)
+        total_tokens = full_latents.shape[1]
+        n_ctx = total_tokens // 2
+        n_tgt = total_tokens - n_ctx
 
-        if pred_latents.shape[1] != tgt_latents.shape[1]:
-            n = min(pred_latents.shape[1], tgt_latents.shape[1])
-            pred_latents = pred_latents[:, :n]
-            tgt_latents = tgt_latents[:, :n]
+        ctx_latents = full_latents[:, :n_ctx]
+        tgt_latents = full_latents[:, n_ctx:]
+
+        pred_latents = self.predict_future_latents(
+            ctx_latents,
+            total_tokens=total_tokens,
+            action_cond=action_cond,
+        )
+
+        # VJEPA2Predictor outputs concatenated [context, target] tokens; keep target predictions
+        if pred_latents.shape[1] > n_tgt:
+            pred_latents = pred_latents[:, -n_tgt:]
+        elif pred_latents.shape[1] < n_tgt:
+            tgt_latents = tgt_latents[:, : pred_latents.shape[1]]
 
         loss = F.mse_loss(pred_latents, tgt_latents)
         cos_sim = F.cosine_similarity(pred_latents, tgt_latents, dim=-1).mean()
