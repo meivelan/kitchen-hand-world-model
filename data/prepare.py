@@ -172,6 +172,145 @@ def _resolve_episode_paths(
     return parquet_path, video_path
 
 
+def _decode_needed_frames_pyav(
+    video_path: Path,
+    needed_indices: set[int],
+    image_size: int,
+) -> dict[int, np.ndarray]:
+    """Decode a set of frame indices from `video_path` in a single sequential PyAV pass."""
+    import av
+
+    if not needed_indices:
+        return {}
+
+    max_idx = max(needed_indices)
+    collected: dict[int, np.ndarray] = {}
+
+    with av.open(str(video_path)) as container:
+        stream = container.streams.video[0]
+        for idx, frame in enumerate(container.decode(stream)):
+            if idx in needed_indices:
+                rgb = frame.to_ndarray(format="rgb24")
+                collected[idx] = cv2.resize(rgb, (image_size, image_size), interpolation=cv2.INTER_AREA)
+            if idx >= max_idx:
+                break
+
+    return collected
+
+
+def _prepare_v3(
+    raw_dir: Path,
+    output_dir: Path,
+    info: dict[str, Any],
+    camera: str,
+    num_frames: int,
+    stride: int,
+    clip_stride: int,
+    image_size: int,
+    max_episodes: int | None,
+    max_clips_per_episode: int,
+    seed: int,
+) -> list[ClipRecord]:
+    """Prepare clips from LeRobot v3.0 sharded parquet + shared MP4 files."""
+    fps = float(info.get("fps", 15))
+    video_key = f"observation.images.{camera}"
+
+    ep_files = sorted((raw_dir / "meta" / "episodes").rglob("*.parquet"))
+    ep_meta = pd.concat([pd.read_parquet(p) for p in ep_files], ignore_index=True)
+    ep_meta = ep_meta.sort_values("episode_index").reset_index(drop=True)
+    if max_episodes is not None:
+        ep_meta = ep_meta.head(max_episodes)
+
+    episode_indices = [int(e) for e in ep_meta["episode_index"].tolist()]
+    episode_splits = split_episodes(episode_indices, seed=seed)
+
+    data_files = sorted((raw_dir / "data").rglob("*.parquet"))
+    all_df = pd.concat([pd.read_parquet(p) for p in data_files], ignore_index=True)
+
+    clips_dir = output_dir / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    span = (num_frames - 1) * stride + 1
+
+    # Group planned clips by shared MP4 path so each MP4 is decoded in one pass
+    video_jobs: dict[Path, list[dict[str, Any]]] = {}
+    needed_by_video: dict[Path, set[int]] = {}
+
+    chunk_col = f"videos/{video_key}/chunk_index"
+    file_col = f"videos/{video_key}/file_index"
+    ts_col = f"videos/{video_key}/from_timestamp"
+
+    for _, ep_row in ep_meta.iterrows():
+        ep = int(ep_row["episode_index"])
+        ep_df = all_df[all_df["episode_index"] == ep].sort_values("frame_index").reset_index(drop=True)
+        n_rows = len(ep_df)
+        if n_rows < span:
+            continue
+
+        v_chunk = int(ep_row[chunk_col]) if chunk_col in ep_row else 0
+        v_file = int(ep_row[file_col]) if file_col in ep_row else 0
+        from_ts = float(ep_row[ts_col]) if ts_col in ep_row else 0.0
+        ep_video_offset = int(round(from_ts * fps))
+
+        video_path = raw_dir / "videos" / video_key / f"chunk-{v_chunk:03d}" / f"file-{v_file:03d}.mp4"
+        if not video_path.exists():
+            continue
+
+        states = np.stack(ep_df["observation.state"].to_numpy()).astype(np.float32)
+        actions = np.stack(ep_df["action"].to_numpy()).astype(np.float32)
+        action_cond_full = np.concatenate([states, actions], axis=-1)
+
+        starts = list(range(0, n_rows - span + 1, clip_stride))[:max_clips_per_episode]
+        for start_frame in starts:
+            local_indices = [start_frame + i * stride for i in range(num_frames)]
+            global_indices = [ep_video_offset + f for f in local_indices]
+            task_index = int(ep_df["task_index"].iloc[start_frame]) if "task_index" in ep_df.columns else -1
+
+            video_jobs.setdefault(video_path, []).append(
+                {
+                    "ep": ep,
+                    "start_frame": start_frame,
+                    "end_frame": local_indices[-1],
+                    "global_indices": global_indices,
+                    "action_cond": action_cond_full[local_indices],
+                    "task_index": task_index,
+                }
+            )
+            needed_by_video.setdefault(video_path, set()).update(global_indices)
+
+    records: list[ClipRecord] = []
+    for video_path, jobs in tqdm(video_jobs.items(), desc=f"Decoding {camera}"):
+        decoded = _decode_needed_frames_pyav(video_path, needed_by_video[video_path], image_size)
+        for job in jobs:
+            g_idxs = job["global_indices"]
+            if not all(idx in decoded for idx in g_idxs):
+                continue
+            frames = np.stack([decoded[idx] for idx in g_idxs], axis=0).transpose(0, 3, 1, 2)
+            ep = job["ep"]
+            start_frame = job["start_frame"]
+            clip_id = f"ep{ep:04d}_f{start_frame:05d}"
+            clip_path = clips_dir / f"{clip_id}.pt"
+            torch.save(
+                {
+                    "frames": torch.from_numpy(frames),
+                    "action_cond": torch.from_numpy(job["action_cond"]),
+                },
+                clip_path,
+            )
+            records.append(
+                ClipRecord(
+                    clip_id=clip_id,
+                    episode_index=ep,
+                    split=episode_splits[ep],
+                    start_frame=start_frame,
+                    end_frame=job["end_frame"],
+                    task_index=job["task_index"],
+                    path=str(clip_path.relative_to(output_dir)),
+                )
+            )
+
+    return records
+
+
 def prepare_dataset(
     raw_dir: Path,
     output_dir: Path,
@@ -192,70 +331,88 @@ def prepare_dataset(
     with info_path.open("r", encoding="utf-8") as f:
         info = json.load(f)
 
-    total_episodes = int(info.get("total_episodes", 100))
-    chunks_size = int(info.get("chunks_size", 1000))
-    episode_indices = list(range(total_episodes))
-    if max_episodes is not None:
-        episode_indices = episode_indices[:max_episodes]
+    if (raw_dir / "meta" / "episodes").exists():
+        records = _prepare_v3(
+            raw_dir=raw_dir,
+            output_dir=output_dir,
+            info=info,
+            camera=camera,
+            num_frames=num_frames,
+            stride=stride,
+            clip_stride=clip_stride,
+            image_size=image_size,
+            max_episodes=max_episodes,
+            max_clips_per_episode=max_clips_per_episode,
+            seed=seed,
+        )
+        total_eps = len({r.episode_index for r in records})
+    else:
+        total_episodes = int(info.get("total_episodes", 100))
+        chunks_size = int(info.get("chunks_size", 1000))
+        episode_indices = list(range(total_episodes))
+        if max_episodes is not None:
+            episode_indices = episode_indices[:max_episodes]
 
-    episode_splits = split_episodes(episode_indices, seed=seed)
+        episode_splits = split_episodes(episode_indices, seed=seed)
 
-    clips_dir = output_dir / "clips"
-    clips_dir.mkdir(parents=True, exist_ok=True)
-    records: list[ClipRecord] = []
+        clips_dir = output_dir / "clips"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        records = []
 
-    span = (num_frames - 1) * stride + 1
-    for ep in tqdm(episode_indices, desc=f"Preparing {repo_id} ({camera})"):
-        parquet_path, video_path = _resolve_episode_paths(raw_dir, ep, camera, chunks_size)
-        if not parquet_path.exists() or not video_path.exists():
-            continue
-
-        df = pd.read_parquet(parquet_path)
-        n_rows = len(df)
-        if n_rows < span:
-            continue
-
-        states = np.stack(df["observation.state"].to_numpy()).astype(np.float32)
-        actions = np.stack(df["action"].to_numpy()).astype(np.float32)
-        action_cond_full = np.concatenate([states, actions], axis=-1)  # (N, 14)
-
-        starts = list(range(0, n_rows - span + 1, clip_stride))[:max_clips_per_episode]
-        for start_frame in starts:
-            frame_indices = [start_frame + i * stride for i in range(num_frames)]
-            try:
-                frames = sample_clip_frames(
-                    video_path,
-                    start_frame=start_frame,
-                    num_frames=num_frames,
-                    stride=stride,
-                    image_size=image_size,
-                )
-            except ValueError:
+        span = (num_frames - 1) * stride + 1
+        for ep in tqdm(episode_indices, desc=f"Preparing {repo_id} ({camera})"):
+            parquet_path, video_path = _resolve_episode_paths(raw_dir, ep, camera, chunks_size)
+            if not parquet_path.exists() or not video_path.exists():
                 continue
 
-            action_cond = action_cond_full[frame_indices]
-            task_index = int(df["task_index"].iloc[start_frame]) if "task_index" in df.columns else -1
-            clip_id = f"ep{ep:04d}_f{start_frame:05d}"
-            clip_path = clips_dir / f"{clip_id}.pt"
-            torch.save(
-                {
-                    "frames": torch.from_numpy(frames),
-                    "action_cond": torch.from_numpy(action_cond),
-                },
-                clip_path,
-            )
-            records.append(
-                ClipRecord(
-                    clip_id=clip_id,
-                    episode_index=ep,
-                    split=episode_splits[ep],
-                    start_frame=start_frame,
-                    end_frame=frame_indices[-1],
-                    task_index=task_index,
-                    path=str(clip_path.relative_to(output_dir)),
-                )
-            )
+            df = pd.read_parquet(parquet_path)
+            n_rows = len(df)
+            if n_rows < span:
+                continue
 
+            states = np.stack(df["observation.state"].to_numpy()).astype(np.float32)
+            actions = np.stack(df["action"].to_numpy()).astype(np.float32)
+            action_cond_full = np.concatenate([states, actions], axis=-1)
+
+            starts = list(range(0, n_rows - span + 1, clip_stride))[:max_clips_per_episode]
+            for start_frame in starts:
+                frame_indices = [start_frame + i * stride for i in range(num_frames)]
+                try:
+                    frames = sample_clip_frames(
+                        video_path,
+                        start_frame=start_frame,
+                        num_frames=num_frames,
+                        stride=stride,
+                        image_size=image_size,
+                    )
+                except ValueError:
+                    continue
+
+                action_cond = action_cond_full[frame_indices]
+                task_index = int(df["task_index"].iloc[start_frame]) if "task_index" in df.columns else -1
+                clip_id = f"ep{ep:04d}_f{start_frame:05d}"
+                clip_path = clips_dir / f"{clip_id}.pt"
+                torch.save(
+                    {
+                        "frames": torch.from_numpy(frames),
+                        "action_cond": torch.from_numpy(action_cond),
+                    },
+                    clip_path,
+                )
+                records.append(
+                    ClipRecord(
+                        clip_id=clip_id,
+                        episode_index=ep,
+                        split=episode_splits[ep],
+                        start_frame=start_frame,
+                        end_frame=frame_indices[-1],
+                        task_index=task_index,
+                        path=str(clip_path.relative_to(output_dir)),
+                    )
+                )
+        total_eps = len(episode_indices)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / "manifest.json"
     with manifest_path.open("w", encoding="utf-8") as f:
         json.dump([asdict(r) for r in records], f, indent=2)
@@ -267,7 +424,7 @@ def prepare_dataset(
             "data/ and videos/ exist under --raw_dir."
         )
 
-    print(f"Saved {len(records)} clips across {len(episode_indices)} episodes to {output_dir}")
+    print(f"Saved {len(records)} clips across {total_eps} episodes to {output_dir}")
     return records
 
 
