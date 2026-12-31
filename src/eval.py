@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import torch
@@ -98,12 +99,29 @@ def main(args: argparse.Namespace) -> None:
     for name, mse, cos in results:
         print(f"{name:<26} | {mse:>10.4f} | {cos:>10.4f}")
 
+    out_path = args.output_json or (args.checkpoint.parent / f"eval_{args.split}.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "split": args.split,
+                "checkpoint": str(args.checkpoint),
+                "results": [
+                    {"method": name, "mse": mse, "cosine_sim": cos} for name, mse, cos in results
+                ],
+            },
+            f,
+            indent=2,
+        )
+    print(f"Saved evaluation artifact to {out_path}")
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate action-conditioned world model baselines.")
     parser.add_argument("--data_dir", type=Path, default=Path("data/processed"))
     parser.add_argument("--split", type=str, default="test", choices=["val", "test"])
     parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/best.pt"))
+    parser.add_argument("--output_json", type=Path, default=None)
     parser.add_argument("--model_id", type=str, default=DEFAULT_MODEL_ID)
     parser.add_argument("--batch_size", type=int, default=4)
     return parser.parse_args()

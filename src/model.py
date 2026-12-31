@@ -7,7 +7,9 @@ the predictor's latent space.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -33,6 +35,23 @@ class ModelConfig:
     use_lora: bool = True
     use_action_conditioning: bool = True
     freeze_encoder: bool = True
+    cache_dir: str | None = None
+
+
+def resolve_cache_dir(cache_dir: str | Path | None = None) -> str | None:
+    """Use `<repo>/models` locally so weights don't go to `~/`, and default HF cache on Kaggle."""
+    if cache_dir is not None:
+        path = Path(cache_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    is_kaggle = bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE")) or Path("/kaggle/working").exists()
+    if is_kaggle:
+        return None
+
+    local_models_dir = Path(__file__).resolve().parent.parent / "models"
+    local_models_dir.mkdir(parents=True, exist_ok=True)
+    return str(local_models_dir)
 
 
 class ActionEncoder(nn.Module):
@@ -59,8 +78,9 @@ class ActionConditionedVJEPA2(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-        self.processor = AutoVideoProcessor.from_pretrained(cfg.model_id)
-        self.backbone = AutoModel.from_pretrained(cfg.model_id)
+        cache_dir = resolve_cache_dir(cfg.cache_dir)
+        self.processor = AutoVideoProcessor.from_pretrained(cfg.model_id, cache_dir=cache_dir)
+        self.backbone = AutoModel.from_pretrained(cfg.model_id, cache_dir=cache_dir)
 
         if cfg.freeze_encoder:
             for param in self.backbone.parameters():
