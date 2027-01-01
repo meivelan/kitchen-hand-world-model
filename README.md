@@ -57,10 +57,10 @@ _TBD — populate after running `python -m src.eval`._
 
 | Model / Baseline | Latent Prediction MSE ↓ | Cosine Similarity ↑ | Notes |
 | --- | --- | --- | --- |
-| No-change baseline | - | - | |
-| Untuned V-JEPA 2 | - | - | |
-| Tuned + Shuffled Actions | - | - | |
-| **Tuned + True Actions (Ours)** | - | - | |
+| No-change baseline | 10.3193  | 0.4678 | |
+| Untuned V-JEPA 2 | 7.7345  | 0.5815 | |
+| Tuned + Shuffled Actions | 5.4834  | 0.6862 | |
+| **Tuned + True Actions (Ours)** | 5.4820  | 0.6863 | |
 
 ## Known Limitations & Failure Modes
 
