@@ -57,10 +57,10 @@ _TBD — populate after running `python -m src.eval`._
 
 | Model / Baseline | Latent Prediction MSE ↓ | Cosine Similarity ↑ | Notes |
 | --- | --- | --- | --- |
-| No-change baseline | 10.3193  | 0.4678 | |
-| Untuned V-JEPA 2 | 7.7345  | 0.5815 | |
-| Tuned + Shuffled Actions | 5.4834  | 0.6862 | |
-| **Tuned + True Actions (Ours)** | 5.4820  | 0.6863 | |
+| No-change baseline | 10.3193  | 0.4678 | Lower bound for static scenes; fails when robot arm moves rapidly |
+| Untuned V-JEPA 2 | 7.7345  | 0.5815 | Pretrained ViT-L predictor without domain adaptation or actions |
+| Tuned + Shuffled Actions | 5.4834  | 0.6862 | Conditioning sensitivity check; gap vs. True Actions measures action reliance |
+| **Tuned + True Actions (Ours)** | 5.4820  | 0.6863 | Best MSE/Cosine; e.g. "LoRA r=8, 20 epochs on 80 train episodes (16-frame clips) |
 
 ## Known Limitations & Failure Modes
 
